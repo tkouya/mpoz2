@@ -1,0 +1,16 @@
+mpoz2: Multiple Precision Ozaki scheme II
+=========================================
+
+Maintainer
+----------
+Tomonori Kouya <tkouya@gmail.com>
+Otemon Gakuin University
+
+Acknowledgements
+----------------
+The Ozaki scheme II algorithm is due to K. Ozaki, Y. Uchino and
+T. Imamura, "Ozaki Scheme II: A GEMM-oriented emulation of
+floating-point matrix multiplication using an integer modular
+technique", arXiv:2504.08009, 2025.
+
+This work was supported by JSPS KAKENHI Grant Number JP26K14846.

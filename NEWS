@@ -1,0 +1,18 @@
+mpoz2 NEWS
+==========
+
+0.0.1 (2026-08)
+---------------
+First public release.
+
+* Ozaki scheme II GEMM for MPFR arbitrary precision and for DD/TD/QD
+  multi-component precision.
+* Direct conversion between the non-overlapping expansion format and the
+  internal fixed-point representation (no MPFR round trip).
+* Blocked LU decomposition with partial pivoting; the Schur complement
+  update is delegated to the Ozaki scheme II GEMM.
+* CPU kernels: Intel AMX-INT8 (x86-64) and Arm SVE2 i8mm (aarch64).
+* Back-ends: INT8 (default) and binary64, with automatic fallback to
+  binary64 when the INT8 modulus-table capacity is exceeded.
+* Header-only CUDA implementation with INT8, FP16, FP8 (E4M3), FP4 (E2M1)
+  and binary64 back-ends.
