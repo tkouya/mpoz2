@@ -199,6 +199,113 @@ oz2_ctx *oz2_ctx_new(size_t K, unsigned t_bits, oz2_backend backend)
     return c;
 }
 
+/* ------------------------------------------------------------------ slice */
+/* Build a context whose significand is cut into `nslice` chunks of w bits.
+ * Each digit group is a product of two chunks, so a single CRT pass only has
+ * to represent |sum_k v u| <= K * nslice * 2^(2w): the modulus set is sized
+ * for that, not for the full 2t bits.  w is rounded up to a multiple of 16 so
+ * that a chunk is a whole number of base-2^16 digits and the existing Horner
+ * residue loop can be reused unchanged on a digit range. */
+oz2_ctx *oz2_ctx_new_slice(size_t K, unsigned t_bits, oz2_backend backend,
+                           int nslice)
+{
+    if (nslice <= 1) return oz2_ctx_new(K, t_bits, backend);
+    if (K == 0 || t_bits == 0) return NULL;
+
+    unsigned w = (t_bits + (unsigned)nslice - 1) / (unsigned)nslice;
+    w = (w + 15u) & ~15u;                       /* whole base-2^16 digits */
+    if (w == 0) return NULL;
+
+    /* one CRT pass must hold sum_k of one digit group */
+    double need = 2.0 * (double)w + log2((double)K) + log2((double)nslice) + 3.0;
+
+    static uint32_t mlist[OZ2_MAX_MODULI];
+    static uint8_t  nlist[OZ2_MAX_MODULI];
+    int navail;
+    if (backend == OZ2_FP64) {
+        double bits = log2((double)oz2_fp64_mmax(K));
+        int want = (int)(need / (bits - 0.02)) + 4;
+        if (want > OZ2_MAX_MODULI) want = OZ2_MAX_MODULI;
+        navail = oz2_build_modlist_fp64(mlist, nlist, want, K);
+    } else {
+        navail = oz2_build_modlist(mlist, nlist, OZ2_MAX_MODULI);
+    }
+    if (navail < 0) return NULL;
+
+    int L = 0; double acc = 0.0;
+    while (acc <= need && L < navail) { acc += log2((double)mlist[L]); L++; }
+    if (acc <= need) return NULL;               /* caller falls back */
+
+    oz2_ctx *c = (oz2_ctx *)calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->backend = backend;
+    c->mmax = (backend == OZ2_FP64) ? oz2_fp64_mmax(K) : OZ2_M2_MAX;
+    c->K = K; c->t = t_bits;
+    c->nd = (t_bits + 1 + 15) / 16;
+    c->nslice = nslice;
+    c->w  = w;
+    c->wd = w / 16;
+    /* the chunks must cover the whole significand */
+    if ((unsigned)nslice * c->wd < c->nd) c->nslice = (int)((c->nd + c->wd - 1) / c->wd);
+    c->L = L;
+    c->mod = (oz2_mod *)calloc((size_t)L, sizeof(oz2_mod));
+    if (!c->mod) { free(c); return NULL; }
+    int plane = 0;
+    for (int i = 0; i < L; i++) {
+        c->mod[i].m     = mlist[i];
+        c->mod[i].nlimb = nlist[i];
+        c->mod[i].dinv  = 1.0 / (double)mlist[i];
+        c->mod[i].plane = (uint32_t)plane;
+        plane += (nlist[i] == 1) ? 1 : 3;
+    }
+    c->nplane = plane;
+    oz2_crt_setup(c);
+    return c;
+}
+
+/* T(L) = A/L + B*L with A the conversion time and B the GEMM time at L = 1.
+ * Both scale with the modulus count, so the ratio A/B is well approximated by
+ * (conversion work) / (GEMM work) = (nd * L1) / (nplane1 * K) with the L = 1
+ * tables.  Rather than model that from first principles we use the measured
+ * crossover: conversion dominates by ~1.5 orders of magnitude at t ~ 1000 and
+ * grows relative to the GEMM as t^1, so L* ~ sqrt(t/90) fits the measured
+ * optima (L* = 3.4 at t = 1050, 7.8 at t = 8218). */
+/* Slice count minimising the modelled runtime.
+ *
+ * With L slices the conversion cost falls as 1/L (the modulus count needed
+ * to cover a chunk shrinks proportionally) while the GEMM cost grows as L
+ * (the digit-group window widens), so
+ *     T(L) ~ A/L + B L,   L* = sqrt(A/B).
+ * A is proportional to nd*(M*K + K*N) and B to M*N*K, hence
+ *     L* = sqrt(r * nd * (M + N) / (M * N)),
+ * independent of the modulus count and of the precision except through nd.
+ * r is the ratio of the machine's per-digit residue cost to its per-flop
+ * DGEMM cost; r = 17.9 reproduces the measured optima on Arm/GB10
+ *     p    = 1024 2048 4096 8192 16384   (n = 512)
+ *     L*   =    2    3    4    6     8
+ *     meas =    1    3    4    6     8
+ * and the curve is flat enough near the minimum that being one slice off
+ * costs a few per cent.  L* <= 2 never beat the single-pass path on either
+ * measured machine -- the fixed costs of the sliced driver eat the small
+ * modelled gain -- so it is reported as 1.  Override with OZ2_NSLICE (or
+ * oz2_opts.nslice) when tuning a different machine.                        */
+int oz2_slice_hint(size_t M, size_t N, size_t K, unsigned t_bits,
+                   oz2_backend backend)
+{
+    (void)K;
+    { const char *e = getenv("OZ2_NSLICE"); if (e) { int v = atoi(e); if (v > 0) return v; } }
+    if (!M || !N) return 1;
+    const double nd = ceil((double)t_bits / 16.0);
+    /* r is larger for INT8: its matrix engine is ~15x faster per operation
+     * than DGEMM on the measured machines while its 14-bit moduli make the
+     * conversion ~1.65x heavier, so the balance point sits at more slices. */
+    const double r  = (backend == OZ2_FP64) ? 17.9 : 30.0;
+    int L = (int)(sqrt(r * nd * (double)(M + N) / ((double)M * (double)N)) + 0.5);
+    if (L <= 2) return 1;
+    if (L > 64) L = 64;
+    return L;
+}
+
 void oz2_ctx_free(oz2_ctx *c)
 {
     if (!c) return;
@@ -287,4 +394,21 @@ void oz2_ctx_report(const oz2_ctx *c, FILE *fp)
     fprintf(fp, "    CRT limbs (np)    : %ld\n", (long)c->np);
     fprintf(fp, "    modulus range     : %u ... %u\n",
             c->mod[0].m, c->mod[c->L - 1].m);
+}
+
+/* Context honouring oz2_opts.nslice: 0 selects the heuristic optimum, 1
+ * forces the single-pass construction, >1 forces that slice count.  If the
+ * requested slicing cannot be realised (no modulus set covers the chunk
+ * width, or the backend has no sliced kernel) the single-pass context is
+ * returned, so callers never lose a result to a tuning choice. */
+oz2_ctx *oz2_ctx_new_opts(size_t M, size_t N, size_t K, unsigned t_bits,
+                          const oz2_opts *o)
+{
+    int ns = o ? o->nslice : 0;
+    oz2_backend be = o ? o->backend : OZ2_AMX_INT8;
+    if (ns == 1) return oz2_ctx_new(K, t_bits, be);
+    if (ns == 0) ns = oz2_slice_hint(M, N, K, t_bits, be);
+    if (ns <= 1) return oz2_ctx_new(K, t_bits, be);
+    oz2_ctx *c = oz2_ctx_new_slice(K, t_bits, be, ns);
+    return c ? c : oz2_ctx_new(K, t_bits, be);
 }

@@ -12,7 +12,15 @@ First public release.
 * Blocked LU decomposition with partial pivoting; the Schur complement
   update is delegated to the Ozaki scheme II GEMM.
 * CPU kernels: Intel AMX-INT8 (x86-64) and Arm SVE2 i8mm (aarch64).
-* Back-ends: INT8 (default) and binary64, with automatic fallback to
-  binary64 when the INT8 modulus-table capacity is exceeded.
+* Slice splitting on the CPU for both back-ends: the significand is cut
+  into `nslice` chunks and each digit group is reconstructed separately,
+  so the conversion cost falls as 1/nslice while the GEMM count grows.
+  The slice count is chosen automatically from a measured cost model
+  (oz2_slice_hint) and can be overridden with oz2_opts.nslice or the
+  OZ2_NSLICE environment variable.  This removes the INT8 modulus-table
+  capacity ceiling (t <~ 11607 bits), so no back-end fallback is needed.
+* Back-ends: INT8 (default) and binary64.  Which is faster depends on the
+  machine's ratio of low-precision to binary64 GEMM throughput; measure
+  both rather than assuming.
 * Header-only CUDA implementation with INT8, FP16, FP8 (E4M3), FP4 (E2M1)
   and binary64 back-ends.

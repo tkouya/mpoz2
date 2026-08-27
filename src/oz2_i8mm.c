@@ -72,13 +72,41 @@ void oz2_amx_packB_ref(size_t K, size_t N, const int8_t *B, size_t ldb, int8_t *
 /* ---------------------------------------------------------------------- */
 /* 8x8 micro-kernel: full-K register accumulation, C written exactly once. */
 
+/* `acc` != 0 continues an existing C tile instead of starting from zero.
+ * The sliced driver needs this: one digit group is a sum over several
+ * (chunk_A, chunk_B) pairs, and accumulating in the registers keeps that
+ * sum free, where a temporary plus a separate add would cost an extra
+ * M*NP int32 read-modify-write per term.                                 */
 static inline void oz2_mk8x8(const int8_t *ap, const int8_t *bp, size_t nkb,
-                             int32_t *c, size_t ldc)
+                             int32_t *c, size_t ldc, int acc)
 {
-    int32x4_t c00 = vdupq_n_s32(0), c01 = c00, c02 = c00, c03 = c00;
-    int32x4_t c10 = c00, c11 = c00, c12 = c00, c13 = c00;
-    int32x4_t c20 = c00, c21 = c00, c22 = c00, c23 = c00;
-    int32x4_t c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    int32x4_t c00, c01, c02, c03, c10, c11, c12, c13;
+    int32x4_t c20, c21, c22, c23, c30, c31, c32, c33;
+    if (acc) {
+        /* undo the store lane layout below: rows 2r and 2r+1 hold the low
+         * and high halves of the four accumulators of row pair r.        */
+#define OZ2_LD_ROWPAIR(r, x0, x1, x2, x3)                                     \
+        do {                                                                  \
+            int32x4_t lo0 = vld1q_s32(c + (2*(r)    ) * ldc);                 \
+            int32x4_t lo1 = vld1q_s32(c + (2*(r)    ) * ldc + 4);             \
+            int32x4_t hi0 = vld1q_s32(c + (2*(r) + 1) * ldc);                 \
+            int32x4_t hi1 = vld1q_s32(c + (2*(r) + 1) * ldc + 4);             \
+            x0 = vcombine_s32(vget_low_s32(lo0), vget_low_s32(hi0));          \
+            x1 = vcombine_s32(vget_high_s32(lo0), vget_high_s32(hi0));        \
+            x2 = vcombine_s32(vget_low_s32(lo1), vget_low_s32(hi1));          \
+            x3 = vcombine_s32(vget_high_s32(lo1), vget_high_s32(hi1));        \
+        } while (0)
+        OZ2_LD_ROWPAIR(0, c00, c01, c02, c03);
+        OZ2_LD_ROWPAIR(1, c10, c11, c12, c13);
+        OZ2_LD_ROWPAIR(2, c20, c21, c22, c23);
+        OZ2_LD_ROWPAIR(3, c30, c31, c32, c33);
+#undef OZ2_LD_ROWPAIR
+    } else {
+        c00 = vdupq_n_s32(0); c01 = c00; c02 = c00; c03 = c00;
+        c10 = c00; c11 = c00; c12 = c00; c13 = c00;
+        c20 = c00; c21 = c00; c22 = c00; c23 = c00;
+        c30 = c00; c31 = c00; c32 = c00; c33 = c00;
+    }
 
     for (size_t kb = 0; kb < nkb; kb++) {
         int8x16_t a0 = vld1q_s8(ap),      a1 = vld1q_s8(ap + 16);
@@ -128,8 +156,9 @@ static size_t oz2_pick_ncb(void)
     return NCB;
 }
 
-void oz2_amx_gemm_i8_serial(size_t M, size_t N, size_t K,
-                            const int8_t *Apack, const int8_t *Bpack, int32_t *C)
+void oz2_amx_gemm_i8_serial_acc(size_t M, size_t N, size_t K,
+                                const int8_t *Apack, const int8_t *Bpack,
+                                int32_t *C, int acc)
 {
     const size_t MP = OZ2_ALIGN(M, 32), NP = OZ2_ALIGN(N, 32), KP = OZ2_ALIGN(K, 64);
     const size_t KB8 = KP / 8, MT8 = MP / 8, NT8 = NP / 8;
@@ -139,12 +168,20 @@ void oz2_amx_gemm_i8_serial(size_t M, size_t N, size_t K,
         for (size_t mi = 0; mi < MT8; mi++)
             for (size_t nj = nc; nj < nchi; nj++)
                 oz2_mk8x8(Apack + mi * KB8 * 64, Bpack + nj * KB8 * 64, KB8,
-                          C + mi * 8 * NP + nj * 8, NP);
+                          C + mi * 8 * NP + nj * 8, NP, acc);
     }
 }
 
-void oz2_amx_gemm_i8(size_t M, size_t N, size_t K,
-                     const int8_t *Apack, const int8_t *Bpack, int32_t *C)
+/* thin wrapper: the original non-accumulating serial entry point */
+void oz2_amx_gemm_i8_serial(size_t M, size_t N, size_t K,
+                            const int8_t *Apack, const int8_t *Bpack, int32_t *C)
+{
+    oz2_amx_gemm_i8_serial_acc(M, N, K, Apack, Bpack, C, 0);
+}
+
+void oz2_amx_gemm_i8_acc(size_t M, size_t N, size_t K,
+                         const int8_t *Apack, const int8_t *Bpack,
+                         int32_t *C, int acc)
 {
     const size_t MP = OZ2_ALIGN(M, 32), NP = OZ2_ALIGN(N, 32), KP = OZ2_ALIGN(K, 64);
     const size_t KB8 = KP / 8, MT8 = MP / 8, NT8 = NP / 8;
@@ -160,7 +197,13 @@ void oz2_amx_gemm_i8(size_t M, size_t N, size_t K,
             for (long mi = 0; mi < (long)MT8; mi++)
                 for (size_t nj = nc; nj < nchi; nj++)
                     oz2_mk8x8(Apack + (size_t)mi * KB8 * 64, Bpack + nj * KB8 * 64,
-                              KB8, C + (size_t)mi * 8 * NP + nj * 8, NP);
+                              KB8, C + (size_t)mi * 8 * NP + nj * 8, NP, acc);
         }
     }
+}
+
+void oz2_amx_gemm_i8(size_t M, size_t N, size_t K,
+                     const int8_t *Apack, const int8_t *Bpack, int32_t *C)
+{
+    oz2_amx_gemm_i8_acc(M, N, K, Apack, Bpack, C, 0);
 }

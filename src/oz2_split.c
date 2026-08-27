@@ -446,9 +446,10 @@ static inline __m512i oz2_cvt64_i32_i8(const int32_t *p)
  * the O(L*N^2) conversion off the memory bus (the driver calls this with
  * blocks of OZ2_LBLK moduli at a time). */
 
-void oz2_pack_residue_A(const oz2_digmat *D, size_t M, size_t K,
-                        const oz2_ctx *ctx, int l0, int l1,
-                        const uint32_t *pwtab, int8_t **planes)
+void oz2_pack_residue_A_range(const oz2_digmat *D, size_t M, size_t K,
+                              const oz2_ctx *ctx, int l0, int l1,
+                              const uint32_t *pwtab, unsigned dofs,
+                              unsigned ndc, int8_t **planes)
 {
     const size_t KP = OZ2_ALIGN(K, 64), KB = KP / 64;
     const unsigned nd = D->nd;
@@ -469,7 +470,8 @@ void oz2_pack_residue_A(const oz2_digmat *D, size_t M, size_t K,
             for (size_t k = K; k < KP; k++) rb[k] = 0;
             for (int l = l0; l < l1; l++) {
                 const oz2_mod *md = &ctx->mod[l];
-                residue_run(dbase, sbase, K, K, nd, md, pwtab + (size_t)l * nd, rb);
+                residue_run(dbase + (size_t)dofs * K, sbase, K, K, ndc, md,
+                                            pwtab + (size_t)l * nd, rb);
                 if (md->nlimb == 1) {
                     int8_t *dst = planes[md->plane];
                     for (size_t kb = 0; kb < KB; kb++)
@@ -511,9 +513,10 @@ static inline void vnni_xpose_4x16(const int8_t *r0, const int8_t *r1,
     oz2_stream64(out, v);
 }
 
-void oz2_pack_residue_B(const oz2_digmat *D, size_t K, size_t N,
-                        const oz2_ctx *ctx, int l0, int l1,
-                        const uint32_t *pwtab, int8_t **planes)
+void oz2_pack_residue_B_range(const oz2_digmat *D, size_t K, size_t N,
+                              const oz2_ctx *ctx, int l0, int l1,
+                              const uint32_t *pwtab, unsigned dofs,
+                              unsigned ndc, int8_t **planes)
 {
     const size_t KP = OZ2_ALIGN(K, 64), KB = KP / 64, NP = OZ2_ALIGN(N, 32);
     const unsigned nd = D->nd;
@@ -541,7 +544,8 @@ void oz2_pack_residue_B(const oz2_digmat *D, size_t K, size_t N,
                             memset(lb + (p * 4 + kd) * ls, 0, NP);
                         continue;
                     }
-                    residue_run(D->dig + k * nd * N, D->sgn + k * N, N, N, nd, md,
+                    residue_run(D->dig + k * nd * N + (size_t)dofs * N,
+                                D->sgn + k * N, N, N, ndc, md,
                                 pwtab + (size_t)l * nd, rb);
                     if (npl == 1) {
                         int8_t *o = lb + kd * ls;
@@ -586,9 +590,10 @@ static inline void oz2_store8_i32_i8(int8_t *dst, const int32_t *src)
     vst1_s8(dst, vmovn_s16(w));
 }
 
-void oz2_pack_residue_A(const oz2_digmat *D, size_t M, size_t K,
-                        const oz2_ctx *ctx, int l0, int l1,
-                        const uint32_t *pwtab, int8_t **planes)
+void oz2_pack_residue_A_range(const oz2_digmat *D, size_t M, size_t K,
+                              const oz2_ctx *ctx, int l0, int l1,
+                              const uint32_t *pwtab, unsigned dofs,
+                              unsigned ndc, int8_t **planes)
 {
     const size_t KP = OZ2_ALIGN(K, 64), KB8 = KP / 8;
     const unsigned nd = D->nd;
@@ -610,7 +615,8 @@ void oz2_pack_residue_A(const oz2_digmat *D, size_t M, size_t K,
             for (size_t k = K; k < KP; k++) rb[k] = 0;
             for (int l = l0; l < l1; l++) {
                 const oz2_mod *md = &ctx->mod[l];
-                residue_run(dbase, sbase, K, K, nd, md, pwtab + (size_t)l * nd, rb);
+                residue_run(dbase + (size_t)dofs * K, sbase, K, K, ndc, md,
+                                            pwtab + (size_t)l * nd, rb);
                 if (md->nlimb == 1) {
                     int8_t *dst = planes[md->plane] + off0;
                     for (size_t kb = 0; kb < KB8; kb++)
@@ -665,9 +671,10 @@ static inline void oz2_xpose8x8(const int8_t *r0, const int8_t *r1,
     vst1q_s8(dst + 48, vreinterpretq_s8_s32(vcombine_s32(v26.val[1], v37.val[1])));
 }
 
-void oz2_pack_residue_B(const oz2_digmat *D, size_t K, size_t N,
-                        const oz2_ctx *ctx, int l0, int l1,
-                        const uint32_t *pwtab, int8_t **planes)
+void oz2_pack_residue_B_range(const oz2_digmat *D, size_t K, size_t N,
+                              const oz2_ctx *ctx, int l0, int l1,
+                              const uint32_t *pwtab, unsigned dofs,
+                              unsigned ndc, int8_t **planes)
 {
     const size_t KP = OZ2_ALIGN(K, 64), KB8 = KP / 8, NP = OZ2_ALIGN(N, 32);
     const unsigned nd = D->nd;
@@ -693,7 +700,8 @@ void oz2_pack_residue_B(const oz2_digmat *D, size_t K, size_t N,
                             memset(lb + (p * 8 + kk) * ls, 0, NP);
                         continue;
                     }
-                    residue_run(D->dig + k * nd * N, D->sgn + k * N, N, N, nd, md,
+                    residue_run(D->dig + k * nd * N + (size_t)dofs * N,
+                                D->sgn + k * N, N, N, ndc, md,
                                 pwtab + (size_t)l * nd, rb);
                     if (npl == 1) {
                         int8_t *o = lb + kk * ls;
@@ -731,6 +739,74 @@ void oz2_pack_residue_B(const oz2_digmat *D, size_t K, size_t N,
  * exact integer as long as K*(m/2)^2 <= 2^53 (guaranteed by the modulus
  * bound sqrt(2^55/K) used when the context is built). */
 
+/* ---- chunk (slice) variants ---------------------------------------------
+ * The significand is stored as nd base-2^16 digits, so chunk `t` of width
+ * wd digits is the contiguous digit range [t*wd, t*wd+wd).  Its residue is
+ * the same Horner run restarted at that digit, i.e. the existing loop with
+ * the digit pointer advanced and the digit count replaced by wd; the powers
+ * table is reused unchanged because the chunk's positional weight 2^(w*t) is
+ * applied later, when the digit groups are combined.  Digits past nd are
+ * zero, so a partially filled last chunk needs no special case.            */
+/* All nslice chunk residues of one modulus in a single pass.
+ *
+ * Calling the single-chunk form nslice times costs nslice OpenMP regions,
+ * nslice scratch allocations and nslice sweeps of the row loop per modulus;
+ * measured, that made the sliced conversion ~2x less efficient per digit
+ * than the unsliced one and ate most of the saving.  Here the row loop is
+ * traversed once and the chunk loop sits inside it, so the per-call cost is
+ * paid once per modulus.  Digits past nd are absent, so a partially filled
+ * top chunk is handled by clamping its digit count (and an entirely empty
+ * chunk stores zeros).                                                     */
+void oz2_residue_dense_A_slices(const oz2_digmat *D, size_t M, size_t K,
+                                const oz2_mod *md, const uint32_t *pw,
+                                int nslice, unsigned wd, double *out)
+{
+    const unsigned nd = D->nd;
+#pragma omp parallel
+    {
+        int32_t *rb = (int32_t *)oz2_alloc(K * sizeof(int32_t) + 256);
+#pragma omp for schedule(static)
+        for (long i = 0; i < (long)M; i++) {
+            const uint16_t *row = D->dig + (size_t)i * nd * K;
+            const uint8_t  *sr  = D->sgn + (size_t)i * K;
+            for (int t = 0; t < nslice; t++) {
+                double  *o  = out + ((size_t)t * M + (size_t)i) * K;
+                unsigned d0 = (unsigned)t * wd;
+                unsigned ndc = (d0 >= nd) ? 0 : ((d0 + wd <= nd) ? wd : nd - d0);
+                if (!ndc) { for (size_t k = 0; k < K; k++) o[k] = 0.0; continue; }
+                residue_run(row + (size_t)d0 * K, sr, K, K, ndc, md, pw, rb);
+                for (size_t k = 0; k < K; k++) o[k] = (double)rb[k];
+            }
+        }
+        oz2_free(rb);
+    }
+}
+
+void oz2_residue_dense_B_slices(const oz2_digmat *D, size_t K, size_t N,
+                                const oz2_mod *md, const uint32_t *pw,
+                                int nslice, unsigned wd, double *out)
+{
+    const unsigned nd = D->nd;
+#pragma omp parallel
+    {
+        int32_t *rb = (int32_t *)oz2_alloc(N * sizeof(int32_t) + 256);
+#pragma omp for schedule(static)
+        for (long k = 0; k < (long)K; k++) {
+            const uint16_t *row = D->dig + (size_t)k * nd * N;
+            const uint8_t  *sr  = D->sgn + (size_t)k * N;
+            for (int t = 0; t < nslice; t++) {
+                double  *o  = out + ((size_t)t * K + (size_t)k) * N;
+                unsigned d0 = (unsigned)t * wd;
+                unsigned ndc = (d0 >= nd) ? 0 : ((d0 + wd <= nd) ? wd : nd - d0);
+                if (!ndc) { for (size_t j = 0; j < N; j++) o[j] = 0.0; continue; }
+                residue_run(row + (size_t)d0 * N, sr, N, N, ndc, md, pw, rb);
+                for (size_t j = 0; j < N; j++) o[j] = (double)rb[j];
+            }
+        }
+        oz2_free(rb);
+    }
+}
+
 void oz2_residue_dense_A(const oz2_digmat *D, size_t M, size_t K,
                          const oz2_mod *md, const uint32_t *pw, double *out)
 {
@@ -765,4 +841,20 @@ void oz2_residue_dense_B(const oz2_digmat *D, size_t K, size_t N,
         }
         oz2_free(rb);
     }
+}
+
+/* Whole-significand wrappers, so existing callers of the single-pass driver
+ * are unchanged: the full digit range is just dofs = 0, ndc = nd.         */
+void oz2_pack_residue_A(const oz2_digmat *D, size_t M, size_t K,
+                        const oz2_ctx *ctx, int l0, int l1,
+                        const uint32_t *pwtab, int8_t **planes)
+{
+    oz2_pack_residue_A_range(D, M, K, ctx, l0, l1, pwtab, 0, D->nd, planes);
+}
+
+void oz2_pack_residue_B(const oz2_digmat *D, size_t K, size_t N,
+                        const oz2_ctx *ctx, int l0, int l1,
+                        const uint32_t *pwtab, int8_t **planes)
+{
+    oz2_pack_residue_B_range(D, K, N, ctx, l0, l1, pwtab, 0, D->nd, planes);
 }

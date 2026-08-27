@@ -19,7 +19,6 @@ extern int  openblas_get_num_threads(void);
 #include <omp.h>
 #endif
 
-#define OZ2_BS 32u          /* residues are stored AoSoA, 32 elements per block */
 
 static inline void oz2_res_put(void *res, int res32, size_t idx, uint32_t v)
 {
@@ -28,7 +27,7 @@ static inline void oz2_res_put(void *res, int res32, size_t idx, uint32_t v)
 }
 
 /* AMX backend: INT32 tile outputs -> residue of rows [i0,i1) modulo md->m */
-static void oz2_reduce_rows(void *res, int res32, int L, int l, size_t i0, size_t i1,
+void oz2_reduce_rows(void *res, int res32, int L, int l, size_t i0, size_t i1,
                             size_t N, size_t NP, int ng, int32_t *const G[3],
                             const oz2_mod *md)
 {
@@ -90,71 +89,8 @@ static void oz2_reduce_rows_f64(void *res, int res32, int L, int l,
     }
 }
 
-/* magnitude limbs + sign + binary exponent -> one MPFR number */
-static inline void oz2_store_mpfr(mpfr_t *dst, mp_limb_t *xmag, mp_size_t np,
-                                  int sg, mpfr_exp_t ex)
-{
-    mp_size_t n = np;
-    while (n > 0 && xmag[n - 1] == 0) n--;
-    if (n == 0) { mpfr_set_zero(*dst, 1); return; }
-    mpz_t z;
-    mpz_roinit_n(z, xmag, sg < 0 ? -n : n);
-    mpfr_set_z_2exp(*dst, z, ex, MPFR_RNDN);
-}
+#include "oz2_store.h"
 
-/* magnitude limbs + sign + binary exponent -> one DD/TD/QD expansion.
- * Peels off nc doubles most-significant-first, each carrying <=53 bits, by
- * reading a 64-bit window below the current top bit. The result is a
- * non-overlapping expansion, i.e. exactly dtq/gdtq's representation, and
- * is produced without constructing any mpfr_t. */
-static inline void oz2_store_exp(double *dst, int nc, const mp_limb_t *xmag,
-                                 mp_size_t np, int sg, mpfr_exp_t ex)
-{
-    for (int c = 0; c < nc; c++) dst[c] = 0.0;
-    mp_size_t n = np;
-    while (n > 0 && xmag[n - 1] == 0) n--;
-    if (n == 0) return;
-    /* index of the most significant set bit */
-    int top = 63; while (!((xmag[n - 1] >> top) & 1ULL)) top--;
-    long msb = (long)(n - 1) * 64 + top;            /* value = X * 2^ex     */
-    long pos = msb;                                  /* next bit to emit     */
-    double sign = (sg < 0) ? -1.0 : 1.0;
-    for (int c = 0; c < nc && pos >= 0; c++) {
-        /* take the 53 bits ending at 'pos' */
-        long lo = pos - 52; if (lo < 0) lo = 0;
-        int nbits = (int)(pos - lo + 1);
-        uint64_t chunk = 0;
-        for (int b = nbits - 1; b >= 0; b--) {
-            long bit = lo + b;
-            mp_size_t w = (mp_size_t)(bit >> 6);
-            int sh = (int)(bit & 63);
-            chunk = (chunk << 1) | ((w < n) ? ((xmag[w] >> sh) & 1ULL) : 0ULL);
-        }
-        /* the last component absorbs everything below it: round it to
-         * nearest instead of truncating, so the whole expansion carries at
-         * most 0.5 ulp rather than 1 ulp of error (this is what makes the
-         * direct path match mpfr_set_z_2exp(..., MPFR_RNDN) on the MPFR
-         * path; without it the relative error is exactly twice as large). */
-        if (c == nc - 1 && lo > 0) {
-            long rb = lo - 1;                    /* first discarded bit */
-            mp_size_t rw = (mp_size_t)(rb >> 6);
-            int rs = (int)(rb & 63);
-            if (rw < n && ((xmag[rw] >> rs) & 1ULL)) {
-                chunk++;
-                if (chunk >> 53) { chunk >>= 1; lo++; }  /* carried out of 53 bits */
-            }
-        }
-        if (chunk) dst[c] = sign * ldexp((double)chunk, (int)(lo + (long)ex));
-        pos = lo - 1;
-        /* skip leading zeros so the next component starts at its own msb */
-        while (pos >= 0) {
-            mp_size_t w = (mp_size_t)(pos >> 6);
-            int sh = (int)(pos & 63);
-            if ((w < n) && ((xmag[w] >> sh) & 1ULL)) break;
-            pos--;
-        }
-    }
-}
 
 static void pow16_table(uint32_t m, unsigned nd, uint32_t *pw)
 {
@@ -162,10 +98,6 @@ static void pow16_table(uint32_t m, unsigned nd, uint32_t *pw)
     for (unsigned d = 0; d < nd; d++) { pw[d] = (uint32_t)x; x = (x << 16) % m; }
 }
 
-typedef struct {
-    double t_split, t_pack, t_gemm, t_red, t_crt, t_out, t_total;
-    double gemm_ops;
-} oz2_prof;
 
 /* nc == 0: A/B/C are mpfr_t arrays.  nc in {1,2,3,4}: A/B/C are arrays of
  * double[nc] expansions (binary64 / DD / TD / QD) handled directly, with no
@@ -217,6 +149,25 @@ static int oz2_gemm_ctx_io(oz2_ctx *ctx,
         if (oz2_digmat_from_mpfr_B(&DB, K, N, (const mpfr_t *)B, ldb, t, nd) < 0) { oz2_digmat_clear(&DA); return -1; }
     }
     pr.t_split = oz2_wtime() - tt;
+
+    /* ---- sliced path: digit groups instead of one large CRT ----------- */
+    if (ctx->nslice > 1) {
+        rc = (ctx->backend == OZ2_FP64)
+           ? oz2_gemm_slice_f64(ctx, M, N, K, &DA, &DB, DA.e, DB.e, C, ldc, nc, &pr)
+           : oz2_gemm_slice_i8 (ctx, M, N, K, &DA, &DB, DA.e, DB.e, C, ldc, nc, &pr);
+        pr.t_total = oz2_wtime() - T0;
+        if (opts->verbose)
+            fprintf(stderr,
+                    "  [oz2] %s slices=%d w=%u split %.3fs  pack %.3fs  "
+                    "gemm %.3fs (%.1f Gop/s)  reduce %.3fs  crt/out %.3fs  "
+                    "total %.3fs\n",
+                    ctx->backend == OZ2_FP64 ? "binary64" : "INT8",
+                    ctx->nslice, ctx->w, pr.t_split, pr.t_pack, pr.t_gemm,
+                    pr.t_gemm > 0 ? pr.gemm_ops / pr.t_gemm * 1e-9 : 0.0,
+                    pr.t_red, pr.t_crt, pr.t_total);
+        oz2_digmat_clear(&DA); oz2_digmat_clear(&DB);
+        return rc;
+    }
 
     const int res32 = (ctx->backend == OZ2_FP64);
     const size_t ressz = res32 ? sizeof(uint32_t) : sizeof(uint16_t);
@@ -326,7 +277,21 @@ static int oz2_gemm_ctx_io(oz2_ctx *ctx,
     nthr = omp_get_max_threads();
 #endif
     const size_t gsz = MP * NP * sizeof(int32_t);
-    int plane_par = (L >= 2 * nthr) && ((double)gsz * 3.0 * nthr <= 768.0 * 1024 * 1024);
+    /* Parallelise over moduli (a private A/B/C set per thread) or inside one
+     * GEMM (a single shared set)?  The deciding quantity is the per-thread
+     * working set A_pack + B_pack + 3*C, not the total allocation: once it
+     * leaves the private cache every accumulation term re-reads C from
+     * memory.  Measured on Arm/GB10 (M=N=K=n, INT8 GEMM throughput):
+     *     n      ws/thread   per-modulus   in-GEMM
+     *     256      0.9 MB     4118 Gop/s   1171 Gop/s
+     *     512      3.5 MB     3833         2727
+     *     768      7.9 MB     2869         3361
+     *     1024    14.0 MB     2160         4328
+     * so the crossover sits between 3.5 and 7.9 MB; 6 MB is used.  The
+     * constant is a cache-size calibration -- re-check it with
+     * OZ2_PLANEPAR=0/1 on a machine with a very different cache.          */
+    const size_t ws_thread = szA + szB + 3 * gsz;
+    int plane_par = (L >= 2 * nthr) && (ws_thread <= OZ2_PLANEPAR_WS);
     { const char *e = getenv("OZ2_PLANEPAR"); if (e) plane_par = atoi(e); }
 
     if (!plane_par) for (int p = 0; p < 3; p++) G[p] = (int32_t *)oz2_alloc(gsz);
@@ -483,7 +448,7 @@ int oz2_gemm_exp(size_t M, size_t N, size_t K,
         unsigned g = opts->guard_bits ? opts->guard_bits : 16;
         t = p + g + (unsigned)ceil(log2((double)K));
     }
-    oz2_ctx *ctx = oz2_ctx_new(K, t, opts->backend);
+    oz2_ctx *ctx = oz2_ctx_new_opts(M, N, K, t, opts);
     if (!ctx) { fprintf(stderr, "oz2: cannot build context for t=%u\n", t); return -1; }
     int rc = oz2_gemm_exp_ctx(ctx, M, N, K, A, lda, B, ldb, C, ldc, nc, opts);
     oz2_ctx_free(ctx);
@@ -503,7 +468,7 @@ int oz2_gemm(size_t M, size_t N, size_t K,
         unsigned g = opts->guard_bits ? opts->guard_bits : 16;
         t = p + g + (unsigned)ceil(log2((double)K));
     }
-    oz2_ctx *ctx = oz2_ctx_new(K, t, opts->backend);
+    oz2_ctx *ctx = oz2_ctx_new_opts(M, N, K, t, opts);
     if (!ctx) { fprintf(stderr, "oz2: cannot build context for t=%u\n", t); return -1; }
     if (opts->verbose) oz2_ctx_report(ctx, stderr);
     int rc = oz2_gemm_ctx(ctx, M, N, K, A, lda, B, ldb, C, ldc, opts);

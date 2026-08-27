@@ -123,12 +123,14 @@ static void oz2_pick_blocks(size_t KB, size_t MT, int nt,
 static inline void oz2_gemm_block(size_t KB, size_t ldc,
                                   const int8_t *Apack, const int8_t *Bpack, int32_t *C,
                                   size_t nc, size_t nchi, size_t m0, size_t mhi,
-                                  size_t KCB)
+                                  size_t KCB, int acc)
 {
     const size_t ldcb = ldc * sizeof(int32_t);
     for (size_t k0 = 0; k0 < KB; k0 += KCB) {
         size_t khi = OZ2_MIN(k0 + KCB, KB);
-        int first = (k0 == 0);
+        /* acc != 0 continues an existing C tile: the sliced driver sums the
+         * (chunk_A, chunk_B) terms of one digit group in place.           */
+        int first = (k0 == 0) && !acc;
         for (size_t n0 = nc; n0 < nchi; n0 += 2) {
             for (size_t mi = m0; mi < mhi; mi += 2) {
                 const int8_t *ap0 = Apack + ((mi    ) * KB + k0) * 1024;
@@ -165,8 +167,9 @@ static inline void oz2_gemm_block(size_t KB, size_t ldc,
 /* Single-threaded variant.  Used when the driver parallelises over the
  * modulus planes instead (small matrices with many moduli: there the
  * per-GEMM OpenMP region and its barriers cost far more than the GEMM). */
-void oz2_amx_gemm_i8_serial(size_t M, size_t N, size_t K,
-                            const int8_t *Apack, const int8_t *Bpack, int32_t *C)
+void oz2_amx_gemm_i8_serial_acc(size_t M, size_t N, size_t K,
+                                const int8_t *Apack, const int8_t *Bpack,
+                                int32_t *C, int acc)
 {
     const size_t MP = OZ2_ALIGN(M, 32), NP = OZ2_ALIGN(N, 32), KP = OZ2_ALIGN(K, 64);
     const size_t KB = KP / 64, MT = MP / 16, NT = NP / 16;
@@ -177,13 +180,19 @@ void oz2_amx_gemm_i8_serial(size_t M, size_t N, size_t K,
         size_t nchi = OZ2_MIN(nc + NCB, NT);
         for (size_t m0 = 0; m0 < MT; m0 += MCB)
             oz2_gemm_block(KB, NP, Apack, Bpack, C, nc, nchi,
-                           m0, OZ2_MIN(m0 + MCB, MT), KCB);
+                           m0, OZ2_MIN(m0 + MCB, MT), KCB, acc);
     }
 }
 
-void oz2_amx_gemm_i8(size_t M, size_t N, size_t K,
-                     const int8_t *Apack, const int8_t *Bpack,
-                     int32_t *C)
+void oz2_amx_gemm_i8_serial(size_t M, size_t N, size_t K,
+                            const int8_t *Apack, const int8_t *Bpack, int32_t *C)
+{
+    oz2_amx_gemm_i8_serial_acc(M, N, K, Apack, Bpack, C, 0);
+}
+
+void oz2_amx_gemm_i8_acc(size_t M, size_t N, size_t K,
+                         const int8_t *Apack, const int8_t *Bpack,
+                         int32_t *C, int acc)
 {
     const size_t MP = OZ2_ALIGN(M, 32), NP = OZ2_ALIGN(N, 32), KP = OZ2_ALIGN(K, 64);
     const size_t KB = KP / 64, MT = MP / 16, NT = NP / 16;
@@ -204,8 +213,14 @@ void oz2_amx_gemm_i8(size_t M, size_t N, size_t K,
 #pragma omp for schedule(static)
             for (long m0 = 0; m0 < (long)MT; m0 += (long)MCB)
                 oz2_gemm_block(KB, NP, Apack, Bpack, C, nc, nchi,
-                               (size_t)m0, OZ2_MIN((size_t)m0 + MCB, MT), KCB);
+                               (size_t)m0, OZ2_MIN((size_t)m0 + MCB, MT), KCB, acc);
         }
         _tile_release();
     }
+}
+
+void oz2_amx_gemm_i8(size_t M, size_t N, size_t K,
+                     const int8_t *Apack, const int8_t *Bpack, int32_t *C)
+{
+    oz2_amx_gemm_i8_acc(M, N, K, Apack, Bpack, C, 0);
 }

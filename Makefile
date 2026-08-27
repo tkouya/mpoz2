@@ -43,12 +43,13 @@ LDFLAGS += -L $(BLAS_PREFIX)/lib -Wl,-rpath,$(BLAS_PREFIX)/lib \
            -L $(GMP_PREFIX)/lib -Wl,-rpath,$(GMP_PREFIX)/lib
 LDLIBS  += -lmpfr -lgmp -lopenblas -lm
 
-SRC := src/oz2_ctx.c $(KERNEL) src/oz2_split.c src/oz2_crt.c src/oz2_gemm.c \
+SRC := src/oz2_ctx.c $(KERNEL) src/oz2_split.c src/oz2_crt.c src/oz2_gemm.c src/oz2_slice.c \
        src/oz2_mp_io.c src/oz2_auto.c src/oz2_lu.c
 OBJ := $(SRC:.c=.o)
 LIB := libmpoz2.a
 
-TESTS := test/test_oz2 test/test_crt test/test_amx test/test_exp_gemm
+TESTS := test/test_oz2 test/test_crt test/test_amx test/test_exp_gemm \
+         test/test_slice
 DEMOS := examples/example
 
 .PHONY: all check dtq-example install uninstall clean distclean cuda

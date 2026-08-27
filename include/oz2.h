@@ -64,6 +64,16 @@ typedef struct {
     unsigned   t;           /* internal significand width in bits           */
     unsigned   nd;          /* number of base-2^16 digits per significand   */
     int        L;           /* number of moduli                             */
+    /* Slice splitting (GPU-style).  nslice == 1 reproduces the original
+     * single-pass construction: one CRT over a large modulus set.  For
+     * nslice > 1 the t-bit significand is cut into nslice chunks of w bits
+     * (w a multiple of 16, so a chunk is a whole number of base-2^16
+     * digits) and each digit group is reconstructed separately, which makes
+     * the per-element conversion cost fall as 1/nslice at the price of a
+     * GEMM count that grows with nslice. */
+    int        nslice;      /* number of chunks (1 = no slicing)            */
+    unsigned   w;           /* chunk width in bits (multiple of 16)         */
+    unsigned   wd;          /* w/16 : base-2^16 digits per chunk            */
     int        nplane;      /* number of INT8 GEMM planes                   */
     oz2_mod   *mod;         /* [L]                                          */
 
@@ -89,18 +99,33 @@ typedef struct {
     int      verbose;    /* 1 => print a per-phase timing report            */
     int      force_ref_crt; /* 1 => scalar GMP mpn CRT (reference path)     */
     oz2_backend backend;    /* OZ2_AMX_INT8 (default) or OZ2_FP64           */
+    /* Slice splitting.  0 => pick with oz2_slice_hint(); 1 => single pass
+     * (the original construction); >1 => that many chunks.  Only the
+     * OZ2_FP64 backend implements slicing at present.                      */
+    int      nslice;
 } oz2_opts;
 
 void oz2_opts_default(oz2_opts *o);
 
 /* Phase 6 backend auto-selection: nearest-neighbour lookup (log N, log p)
- * over the OzII-INT8 vs OzII-FP64 wall-time crossover table measured by
- * the author on aarch64/i8mm (K=4096); see README.md. */
+ * over the OzII-INT8 vs OzII-FP64 wall-time crossover table measured on
+ * this machine (README.md, GB10 aarch64/i8mm section, K=4096). */
 oz2_backend oz2_auto_select(size_t N, unsigned p_bits);
 
 /* --------------------------------------------------------------- context */
 /* Build a context able to reconstruct |c| < K * 2^(2*t) exactly.           */
 oz2_ctx *oz2_ctx_new(size_t K, unsigned t_bits, oz2_backend backend);
+/* Same, but split the significand into `nslice` chunks (see oz2_ctx.nslice).
+ * nslice <= 1 is identical to oz2_ctx_new().  Returns NULL if no modulus set
+ * covers a chunk pair at this width. */
+oz2_ctx *oz2_ctx_new_opts(size_t M, size_t N, size_t K, unsigned t_bits,
+                          const oz2_opts *o);
+oz2_ctx *oz2_ctx_new_slice(size_t K, unsigned t_bits, oz2_backend backend,
+                           int nslice);
+/* Slice count minimising the simple model T(L) = A/L + B*L, from the
+ * measured conversion/GEMM split.  Returns 1 when slicing does not pay. */
+int oz2_slice_hint(size_t M, size_t N, size_t K, unsigned t_bits,
+                   oz2_backend backend);
 
 /* Largest internal significand width t (bits) the built-in modulus table can
  * reconstruct for this K/backend; 0 if none. The usable output precision is
@@ -212,6 +237,16 @@ void oz2_amx_gemm_i8(size_t M, size_t N, size_t K,
 void oz2_amx_gemm_i8_serial(size_t M, size_t N, size_t K,
                             const int8_t *Apack, const int8_t *Bpack,
                             int32_t *C);
+/* ... and its accumulating form, C += Apack*Bpack when acc != 0, used by
+ * the sliced driver to sum the (chunk_A, chunk_B) terms of a digit group */
+void oz2_amx_gemm_i8_serial_acc(size_t M, size_t N, size_t K,
+                                const int8_t *Apack, const int8_t *Bpack,
+                                int32_t *C, int acc);
+/* internally parallel accumulating form: preferred when M*N is large enough
+ * that one C tile per thread no longer fits the shared cache */
+void oz2_amx_gemm_i8_acc(size_t M, size_t N, size_t K,
+                         const int8_t *Apack, const int8_t *Bpack,
+                         int32_t *C, int acc);
 
 #ifdef __cplusplus
 }

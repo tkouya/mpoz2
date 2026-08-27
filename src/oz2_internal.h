@@ -67,7 +67,49 @@ void oz2_residue_dense_A(const oz2_digmat *D, size_t M, size_t K,
                          const oz2_mod *md, const uint32_t *pw, double *out);
 void oz2_residue_dense_B(const oz2_digmat *D, size_t K, size_t N,
                          const oz2_mod *md, const uint32_t *pw, double *out);
+void oz2_pack_residue_A_range(const oz2_digmat *D, size_t M, size_t K,
+                              const oz2_ctx *ctx, int l0, int l1,
+                              const uint32_t *pwtab, unsigned dofs,
+                              unsigned ndc, int8_t **planes);
+void oz2_pack_residue_B_range(const oz2_digmat *D, size_t K, size_t N,
+                              const oz2_ctx *ctx, int l0, int l1,
+                              const uint32_t *pwtab, unsigned dofs,
+                              unsigned ndc, int8_t **planes);
+void oz2_residue_dense_A_slices(const oz2_digmat *D, size_t M, size_t K,
+                                const oz2_mod *md, const uint32_t *pw,
+                                int nslice, unsigned wd, double *out);
+void oz2_residue_dense_B_slices(const oz2_digmat *D, size_t K, size_t N,
+                                const oz2_mod *md, const uint32_t *pw,
+                                int nslice, unsigned wd, double *out);
 uint32_t oz2_fp64_mmax(size_t K);
+
+/* per-thread working-set budget deciding the GEMM parallelisation; see the
+ * measured table in oz2_gemm.c */
+#ifndef OZ2_PLANEPAR_WS
+#define OZ2_PLANEPAR_WS ((size_t)6 << 20)
+#endif
+
+/* residues are stored AoSoA, 32 elements per block */
+#define OZ2_BS 32u
+
+/* per-stage timings shared by the single-pass and sliced drivers */
+typedef struct {
+    double t_split, t_pack, t_gemm, t_red, t_crt, t_out, t_total;
+    double gemm_ops;
+} oz2_prof;
+
+void oz2_reduce_rows(void *res, int res32, int L, int l, size_t i0, size_t i1,
+                     size_t N, size_t NP, int ng, int32_t *const G[3],
+                     const oz2_mod *md);
+
+int oz2_gemm_slice_i8(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
+                      const oz2_digmat *DA, const oz2_digmat *DB,
+                      const mpfr_exp_t *ea, const mpfr_exp_t *eb,
+                      void *C, size_t ldc, int nc, oz2_prof *pr);
+int oz2_gemm_slice_f64(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
+                       const oz2_digmat *DA, const oz2_digmat *DB,
+                       const mpfr_exp_t *ea, const mpfr_exp_t *eb,
+                       void *C, size_t ldc, int nc, oz2_prof *pr);
 
 /* CRT */
 void oz2_crt_setup(oz2_ctx *c);

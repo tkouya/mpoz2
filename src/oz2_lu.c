@@ -99,7 +99,9 @@ int oz2_lu_timed(size_t n, mpfr_t *A, size_t lda, int *ipiv, size_t b,
             unsigned g = opts->guard_bits ? opts->guard_bits : 16;
             tb = prec + g + (unsigned)ceil(log2((double)b));
         }
-        ctx = oz2_ctx_new(b, tb, opts->backend);
+        /* The Schur updates are (n-b) x (n-b) x b, so the slice heuristic
+         * is fed those dimensions rather than the panel width alone.     */
+        ctx = oz2_ctx_new_opts(n - b, n - b, b, tb, opts);
         if (!ctx) { mpfr_clear(t); mpfr_clear(best); return -4; }
     }
 

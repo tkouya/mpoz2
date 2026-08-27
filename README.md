@@ -107,10 +107,35 @@ make -C cuda                       # optional
 
 mpfr_t *A, *B, *C;              /* M*K, K*N, M*N arrays, precision p */
 oz2_opts opts;
-oz2_opts_default(&opts);        /* INT8 back-end, 16 guard bits */
+oz2_opts_default(&opts);        /* INT8 back-end, 16 guard bits,
+                                   automatic slice count */
 
 oz2_gemm(M, N, K, A, K, B, N, C, N, &opts);
 ```
+
+### Slice splitting
+
+The significand is cut into `opts.nslice` chunks of `w` bits and each digit
+group is reconstructed separately.  The conversion cost (residue computation
+and CRT) falls as `1/nslice` because fewer moduli are needed per pass, while
+the number of low-precision GEMMs grows with `nslice`, so there is an
+interior optimum.  `opts.nslice = 0` (the default) picks it from a measured
+cost model; `1` reproduces the original single-pass construction; a larger
+value forces that many slices.  `OZ2_NSLICE` overrides the heuristic at run
+time.
+
+Slice splitting also removes the capacity ceiling of the INT8 back-end
+(previously `t <~ 11607` bits), because the chunk width is set by the slice
+count rather than by the target precision.
+
+Two notes on accuracy.  With `nslice = 1` the product is reconstructed
+exactly by the CRT, so the result is correct regardless of cancellation in
+the inner products.  With `nslice > 1` the low-order digit groups are
+truncated, and the truncation is bounded relative to `K * 2^(2t)` rather
+than to the computed value; problems with severe cancellation therefore need
+`opts.guard_bits` (or the retained group count, `OZ2_EXTRA_GROUPS`) raised
+accordingly.  One extra guard bit buys one bit of accuracy, one extra
+retained group buys about `w` bits.
 
 For DD/TD/QD, pass the expansion arrays directly — the components of
 `dd_real`/`td_real`/`qd_real` are contiguous `double`s, so an array of them is
