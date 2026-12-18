@@ -1,6 +1,83 @@
 mpoz2 NEWS
 ==========
 
+unreleased
+----------
+LU with the panel on Ozaki II, the GPU back-end and very high precision.
+
+* LU2 (include/oz2_lu2.h; oz2_lu2() for mpfr_t, oz2_zlu2() for mpc_t): the
+  panel factorization and the triangular solves are Ozaki-II products too.
+  Pivot rows are predicted in binary64 (re-predicted in MPFR/MPC when the
+  observed cancellation is deep) and accepted under a threshold test
+  |l_ij| <= 1 + 2^-20 on the computed multipliers (threshold partial
+  pivoting), with a fallback to the classic panel; two-level blocking
+  (nb_outer).  Complex LU of order 2048, p = 106--848: 1.7--2.0x over the
+  Schur-update-only LU on the CPUs, 1.9--2.9x on an H100 and 2.1--2.4x on a
+  GB10 GPU, with the accuracy and backward error of plain MPC.
+* binary64 Ozaki II on NVIDIA GPUs (make GPU=1, OZ2_GPU=1; src/oz2_gpu.cu):
+  residues, DGEMMs and CRT on the device for every MPFR/MPC driver,
+  bit-identical to the CPU.
+* Very high precision: complex products through the real embedding, sliced
+  significands and modular Toom-n_s on the CPU and the GPU (default from
+  t = 2500 bits).  Complex Lotkin LU, n = 2048, p = 12544 on a GB10 GPU:
+  811 s -> 305 s.
+* Ozaki scheme I engine for comparison (include/oz1.h, src/oz1_gemm.c), on
+  binary64 or, on the GPU, binary32/TF32/FP16/BF16 slices (OZ1_GPU_F32).
+* bench/bench_zlu2: LU2_CHECK=1 prints the backward error computed in MPFR;
+  LU2_MAT selects test matrices (randsvd, nearreal, ozrand, ties, wilkinson,
+  ...); LU2_XTSTAT=1 reports the extra bits given to graded products.
+
+Complex matrices (the 2M method, after Caday arXiv:2609.05419).
+
+* Complex GEMM, HERK, LU with partial pivoting and Cholesky over mpc_t
+  (include/oz2_complex.h), with four plans: 4M, 3M (Karatsuba), 2M and a
+  2M/3M hybrid chosen by a greedy planner.  2M, 3M and the hybrid
+  reconstruct the same exact integers, so their results are bit-identical.
+* Both CPU back-ends for the complex path: binary64 (DGEMM) and INT8, the
+  latter packing the 2M/3M operands straight into the AMX / i8mm tile
+  layout (src/oz2_zpack.c, src/oz2_zi8.c).  Measured on a GB10 (Arm
+  Cortex-X925/A725, SVE2 i8mm): INT8 is 2.25x faster than binary64 at
+  n = 4096, p = 212, and slower below n ~ 1500, where the larger modulus
+  count makes the O(n^2) conversion dominate.
+  oz2_zherk() runs on INT8 only on aarch64, where the A-side and B-side tile
+  layouts coincide so that C = A A^H needs no transpose; elsewhere it falls
+  back to DGEMM.
+* Complex GEMM and HERK on the GPU (cuda/include/oz2_zcuda.cuh), on INT8
+  tensor cores through cuBLASLt, operating on cu_fcomplex<PB>.  With the
+  chunked GPU construction a *pure* 2M plan is counterproductive -- the
+  2M-capable part of the modulus table carries 160.5 of its 362.8 bits, so
+  the chunk count rises and the chunk-pair count grows quadratically -- and
+  the 2M/3M hybrid is the plan to use.
+* Complex GEMM and blocked complex LU in multi-component arithmetic for all
+  eight types of the ladder (float, ds, ts, qs, double, dd, td, qd), on both
+  sides: cuda/include/gdtq_zlinalg.cuh (GPU, gdtq) and bench/zlinalg_dtq.h
+  (CPU, dtq), same algorithms and same output format.  Both sweeps also run
+  the vendor complex GEMM (OpenBLAS cblas_cgemm/cblas_zgemm, cuBLAS
+  cublasCgemm/cublasZgemm) so the two hardware precisions are compared against
+  what one would really use.  Ozaki-II beats the expansion types at every
+  precision measured on the CPU (4.8x at ds, 50x at qd, n = 2048); with the
+  vendor kernels in, the crossover sits at the machine's cheapest-fastest
+  precision -- just above binary32 on GB10's GPU, just above binary64 on the
+  H100 and on the CPU.  This is the straightforward implementation the
+  Ozaki-II drivers are measured against.  Measured on two GPUs, and both
+  answers turn out to be properties of the machine: on a GB10 (FP64:FP32 =
+  1:30) the float-based expansions beat the double-based ones at equal
+  precision by 4-6x and Ozaki-II beats native qd by 210x; on an H100 (1:2)
+  both invert or shrink -- dd beats qs by 6.7x, and Ozaki-II's margin at qd
+  falls to 9.9x (n = 2048).
+  NOTE: anything doing arithmetic in gdtq types must be compiled with
+  -fmad=false; nvcc's default FMA contraction breaks the error-free
+  transformations and silently costs td/qd about a hundred bits.
+* Complex test-matrix generators (bench/zmatgen.h): randsvd, KMS, Cauchy,
+  the exp(phi*randn) family, nearly-real, Vandermonde on an arc, a complex
+  Hilbert variant, the Wilkinson growth matrix and two HPD families.
+* Benchmark drivers (bench/bench_z*.c, bench/run_gb10.sh, bench/run_h100.sh)
+  and the report in doc/oz2_complex_ja.tex.  Measured on seven engines: three
+  CPUs (AMD EPYC 9354P, Arm Cortex-X925/A725 with i8mm, Intel Xeon Gold 6526Y
+  with AMX) times two back-ends, plus two GPUs (GB10 Blackwell, H100 Hopper).
+  2M's end-to-end speedup runs from 1.48x to 1.00x and follows Amdahl's law on
+  the GEMM stage: the stage ratio is structural, its share is the machine's.
+
 0.0.1 (2026-08)
 ---------------
 First public release.

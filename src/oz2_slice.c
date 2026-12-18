@@ -6,6 +6,7 @@
 #include "oz2.h"
 #include "oz2_internal.h"
 #include "oz2_store.h"
+#include "oz2_gpu.h"
 #include <cblas.h>
 extern void openblas_set_num_threads(int);
 extern int  openblas_get_num_threads(void);
@@ -50,6 +51,84 @@ static void acc_add_shifted(mp_limb_t *acc, mp_size_t nw,
     }
     tmp[np] = mpn_lshift(tmp, mag, np, sh);
     mpn_add(acc + lo, acc + lo, nw - lo, tmp, np + 1 <= nw - lo ? np + 1 : nw - lo);
+}
+
+
+/* ------------------------------------------------------------------------
+ * Toom-Cook over Z/mZ for the chunk products.
+ *
+ * Per modulus the digit groups are the coefficients of the polynomial
+ * product A(x) B(x) = sum_g S_g x^g, A(x) = sum_t A_t x^t (t < ns), all mod
+ * m.  The schoolbook form issues one GEMM per (t_a, t_b) pair inside the
+ * retained window [g0, gmax], i.e. ~ns^2/2 GEMMs.  Evaluating A and B at
+ * the 2ns-1 points x = 0, 1, ..., 2ns-2 (mod m), multiplying pointwise
+ * (2ns-1 GEMMs) and interpolating with the inverse Vandermonde matrix mod m
+ * gives every S_g mod m exactly: this is Toom-ns, and in modular arithmetic
+ * it costs nothing in operand size -- the evaluated residues are re-centred
+ * into (-m/2, m/2], so the binary64 exactness bound K (m/2)^2 <= 2^53 is
+ * unchanged.  Needs m prime > 2ns-2, which every binary64 modulus is.
+ * (Karatsuba is the 3-point special case; Toom-ns is the limit, with the
+ * minimum number of products.)  OZ2_SLICE_MUL=0 restores the schoolbook.
+ * ---------------------------------------------------------------------- */
+static uint64_t mulmod(uint64_t a, uint64_t b, uint64_t m) { return (a * b) % m; }
+static uint64_t powmod(uint64_t a, uint64_t e, uint64_t m)
+{
+    uint64_t r = 1 % m; a %= m;
+    while (e) { if (e & 1) r = mulmod(r, a, m); a = mulmod(a, a, m); e >>= 1; }
+    return r;
+}
+/* inverse of the npt x npt Vandermonde V[q][g] = q^g mod m (Gauss-Jordan) */
+static int vander_inv(int npt, uint64_t m, uint64_t *Vi)
+{
+    uint64_t *W = (uint64_t *)malloc((size_t)npt * 2 * npt * sizeof(uint64_t));
+    for (int q = 0; q < npt; q++)
+        for (int g = 0; g < 2 * npt; g++)
+            W[(size_t)q * 2 * npt + g] = (g < npt) ? powmod((uint64_t)q, (uint64_t)g, m)
+                                                   : (uint64_t)(g - npt == q);
+    for (int c = 0; c < npt; c++) {
+        int pr = c;
+        while (pr < npt && W[(size_t)pr * 2 * npt + c] == 0) pr++;
+        if (pr == npt) { free(W); return -1; }
+        if (pr != c)
+            for (int g = 0; g < 2 * npt; g++) {
+                uint64_t t = W[(size_t)c * 2 * npt + g];
+                W[(size_t)c * 2 * npt + g] = W[(size_t)pr * 2 * npt + g];
+                W[(size_t)pr * 2 * npt + g] = t;
+            }
+        uint64_t iv = powmod(W[(size_t)c * 2 * npt + c], m - 2, m);
+        for (int g = 0; g < 2 * npt; g++) W[(size_t)c * 2 * npt + g] = mulmod(W[(size_t)c * 2 * npt + g], iv, m);
+        for (int r = 0; r < npt; r++) {
+            if (r == c) continue;
+            uint64_t f = W[(size_t)r * 2 * npt + c];
+            if (!f) continue;
+            for (int g = 0; g < 2 * npt; g++)
+                W[(size_t)r * 2 * npt + g] = (W[(size_t)r * 2 * npt + g] + m - mulmod(f, W[(size_t)c * 2 * npt + g], m)) % m;
+        }
+    }
+    /* Vi[g][q]: S_g = sum_q Vi[g][q] P(q) */
+    for (int g = 0; g < npt; g++)
+        for (int q = 0; q < npt; q++) Vi[(size_t)g * npt + q] = W[(size_t)g * 2 * npt + npt + q];
+    free(W);
+    return 0;
+}
+
+/* E[q] = sum_t X_t q^t mod m, centred, for X = ns stacked (rows x cols) */
+static void toom_eval(int ns, int npt, size_t cnt, const double *X, double *E,
+                      const int64_t *pw /* [q][t] */, int64_t m)
+{
+#pragma omp parallel for schedule(static)
+    for (long e = 0; e < (long)cnt; e++) {
+        int64_t x[64];
+        for (int t = 0; t < ns; t++) x[t] = (int64_t)X[(size_t)t * cnt + (size_t)e];
+        for (int q = 0; q < npt; q++) {
+            int64_t a = 0;
+            const int64_t *pq = pw + (size_t)q * ns;
+            for (int t = 0; t < ns; t++) a += x[t] * pq[t];      /* < ns 2^20 2^21 */
+            a %= m; if (a < 0) a += m;
+            if (a > m / 2) a -= m;
+            E[(size_t)q * cnt + (size_t)e] = (double)a;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------
@@ -149,6 +228,81 @@ static void slice_reconstruct(const oz2_ctx *ctx, size_t M, size_t N,
  * per group and the reconstructed signed values are shifted into a wide
  * accumulator.
  * ---------------------------------------------------------------------- */
+typedef struct { const oz2_digmat *DA, *DB; size_t M, N, K; const oz2_ctx *ctx;
+                 uint32_t *pw; } slice_gpu_arg;
+static void slice_gpu_fill(void *a_, int l, double *hA, double *hB)
+{
+    slice_gpu_arg *a = (slice_gpu_arg *)a_;
+    const oz2_mod *md = &a->ctx->mod[l];
+    pow16_tab(md->m, a->ctx->nd, a->pw);
+    oz2_residue_dense_A_slices(a->DA, a->M, a->K, md, a->pw, a->ctx->nslice, a->ctx->wd, hA);
+    oz2_residue_dense_B_slices(a->DB, a->K, a->N, md, a->pw, a->ctx->nslice, a->ctx->wd, hB);
+}
+
+/* GPU form: schoolbook window on the device (the products are cheap there,
+ * so Toom's host-side evaluation/interpolation would only add CPU work). */
+static int slice_f64_gpu(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
+                         const oz2_digmat *DA, const oz2_digmat *DB,
+                         const mpfr_exp_t *ea, const mpfr_exp_t *eb,
+                         void *C, size_t ldc, int nc, oz2_prof *pr)
+{
+    const int L = ctx->L, ns = ctx->nslice;
+    int g0, gmax, ng;
+    slice_window(ctx, &g0, &gmax, &ng);
+    if (!getenv("OZ2_GPU_HOSTCRT")) {
+        const unsigned w = ctx->w, nd = ctx->nd;
+        const mp_size_t np = ctx->np;
+        const int nw = (int)(np + (mp_size_t)((w * (unsigned)(ng - 1) + 63) / 64) + 2);
+        uint32_t *pwt = (uint32_t *)malloc((size_t)L * nd * 4), *mm = (uint32_t *)malloc((size_t)L * 4),
+                 *ui = (uint32_t *)malloc((size_t)L * 4);
+        for (int l = 0; l < L; l++) { pow16_tab(ctx->mod[l].m, nd, pwt + (size_t)l * nd);
+                                      mm[l] = ctx->mod[l].m; ui[l] = ctx->mod[l].uinv; }
+        oz2g_crt cr = { L, (int)nd, (int)np, ctx->n32, mm, ui, ctx->Mi32, ctx->P32, ctx->Ph32, pwt };
+        oz2g_dig ga = { DA->dig, DA->sgn }, gb = { DB->dig, DB->sgn };
+        uint64_t *x = NULL; int8_t *sg = NULL;
+        double tt = oz2_wtime();
+        int grc = oz2_gpu_gemm_slice_full(&cr, ctx->wd, ns, g0, ng, w, nw, M, N, K, &ga, &gb, &x, &sg, NULL);
+        free(pwt); free(mm); free(ui);
+        if (pr) pr->t_gemm += oz2_wtime() - tt;
+        if (grc < 0) return -1;
+        if (grc == 0) {
+            tt = oz2_wtime();
+#pragma omp parallel for schedule(static)
+            for (long i = 0; i < (long)M; i++)
+                for (size_t j = 0; j < N; j++) {
+                    size_t e = (size_t)i * N + j;
+                    mpfr_exp_t ex = (mpfr_exp_t)ea[i] + eb[j] - 2 * (mpfr_exp_t)ctx->t + (mpfr_exp_t)(w * (unsigned)g0);
+                    mp_limb_t *xm = (mp_limb_t *)x + e * (size_t)nw;
+                    if (nc) oz2_store_exp((double *)C + ((size_t)i * ldc + j) * (size_t)nc, nc, xm, nw, sg[e], ex);
+                    else    oz2_store_mpfr((mpfr_t *)C + (size_t)i * ldc + j, xm, nw, sg[e], ex);
+                }
+            if (pr) pr->t_crt += oz2_wtime() - tt;
+            return 0;
+        }
+    }
+    const size_t ntile = (M * N + OZ2_BS - 1) / OZ2_BS;
+    uint32_t *res = (uint32_t *)oz2_gpu_pinned(0, (size_t)ng * ntile * (size_t)L * OZ2_BS * sizeof(uint32_t));
+    uint32_t *pw = (uint32_t *)oz2_alloc((size_t)ctx->nd * sizeof(uint32_t));
+    oz2g_mod *gm = (oz2g_mod *)malloc((size_t)L * sizeof(oz2g_mod));
+    if (!res || !pw || !gm) { oz2_free(pw); free(gm); return -1; }
+    for (int l = 0; l < L; l++) { gm[l].m = ctx->mod[l].m; gm[l].kind = OZ2G_SLICE; gm[l].inv2 = gm[l].inv2j = 0; }
+    slice_gpu_arg a = { DA, DB, M, N, K, ctx, pw };
+    double tt = oz2_wtime();
+    int rc = oz2_gpu_modloop(L, gm, M, N, K, ns, ns, ns, g0, ng, slice_gpu_fill, &a, res, NULL, NULL);
+    if (pr) {
+        pr->t_gemm += oz2_wtime() - tt;
+        int nterm = 0;
+        for (int g = g0; g <= gmax; g++) for (int ta = 0; ta < ns; ta++) if (g - ta >= 0 && g - ta < ns) nterm++;
+        pr->gemm_ops += 2.0 * (double)M * (double)N * (double)K * nterm * L;
+    }
+    free(gm); oz2_free(pw);
+    if (rc) return rc;
+    tt = oz2_wtime();
+    slice_reconstruct(ctx, M, N, res, sizeof(uint32_t), 1, ng, g0, ea, eb, C, ldc, nc);
+    if (pr) pr->t_crt += oz2_wtime() - tt;
+    return 0;
+}
+
 int oz2_gemm_slice_f64(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
                        const oz2_digmat *DA, const oz2_digmat *DB,
                        const mpfr_exp_t *ea, const mpfr_exp_t *eb,
@@ -157,6 +311,8 @@ int oz2_gemm_slice_f64(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
     const int      L   = ctx->L;
     const int      ns  = ctx->nslice;
 
+    if (oz2_gpu_active())
+        return slice_f64_gpu(ctx, M, N, K, DA, DB, ea, eb, C, ldc, nc, pr);
     const unsigned wd  = ctx->wd;
     int g0, gmax, ng;
     slice_window(ctx, &g0, &gmax, &ng);
@@ -176,6 +332,28 @@ int oz2_gemm_slice_f64(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
                                           * OZ2_BS * sizeof(uint32_t));
     if (!pw || !Ares || !Bres || !Cd || !res) { rc = -1; goto done; }
 
+    /* Toom-ns when it issues fewer GEMMs than the schoolbook window */
+    const int npt = 2 * ns - 1;
+    int nschool = 0;
+    for (int g = g0; g <= gmax; g++)
+        for (int ta = 0; ta < ns; ta++) if (g - ta >= 0 && g - ta < ns) nschool++;
+    /* with a short inner dimension the GEMMs are too cheap to repay the
+     * O(MN ns^2) evaluation and interpolation: measured slower at K = 128
+     * (thin L_b / TRSM shapes and the inner Schur update), faster at 512  */
+    const size_t kmin = getenv("OZ2_TOOM_KMIN") ? (size_t)atol(getenv("OZ2_TOOM_KMIN")) : 256;
+    int use_toom = (npt < nschool) && ns <= 32 && K >= kmin;
+    { const char *e = getenv("OZ2_SLICE_MUL"); if (e) use_toom = use_toom && atoi(e) != 0; }
+    double *AE = NULL, *BE = NULL, *PQ = NULL;
+    int64_t *pwq = NULL; uint64_t *Vi = NULL;
+    if (use_toom) {
+        AE  = (double *)oz2_alloc((size_t)npt * M * K * sizeof(double));
+        BE  = (double *)oz2_alloc((size_t)npt * K * N * sizeof(double));
+        PQ  = (double *)oz2_alloc((size_t)npt * M * N * sizeof(double));
+        pwq = (int64_t *)malloc((size_t)npt * ns * sizeof(int64_t));
+        Vi  = (uint64_t *)malloc((size_t)npt * npt * sizeof(uint64_t));
+        if (!AE || !BE || !PQ || !pwq || !Vi) { rc = -1; goto done; }
+    }
+
     for (int l = 0; l < L; l++) {
         const oz2_mod *md = &ctx->mod[l];
         pow16_tab(md->m, ctx->nd, pw);
@@ -184,6 +362,57 @@ int oz2_gemm_slice_f64(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
         oz2_residue_dense_A_slices(DA, M, K, md, pw, ns, wd, Ares);
         oz2_residue_dense_B_slices(DB, K, N, md, pw, ns, wd, Bres);
         if (pr) pr->t_pack += oz2_wtime() - tt;
+
+        if (use_toom) {
+            const int64_t m = (int64_t)md->m;
+            tt = oz2_wtime();
+            for (int q = 0; q < npt; q++)
+                for (int t = 0; t < ns; t++) pwq[(size_t)q * ns + t] = (int64_t)powmod((uint64_t)q, (uint64_t)t, (uint64_t)m);
+            if (vander_inv(npt, (uint64_t)m, Vi)) { rc = -5; goto done; }
+            toom_eval(ns, npt, M * K, Ares, AE, pwq, m);
+            toom_eval(ns, npt, K * N, Bres, BE, pwq, m);
+            if (pr) pr->t_pack += oz2_wtime() - tt;
+            tt = oz2_wtime();
+#pragma omp parallel
+            {
+                int id = 0, nt = 1;
+#ifdef _OPENMP
+                id = omp_get_thread_num(); nt = omp_get_num_threads();
+#endif
+                size_t i0 = M * (size_t)id / (size_t)nt;
+                size_t i1 = M * (size_t)(id + 1) / (size_t)nt;
+                for (int q = 0; q < npt && i1 > i0; q++)
+                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                (int)(i1 - i0), (int)N, (int)K, 1.0,
+                                AE + (size_t)q * M * K + i0 * K, (int)K,
+                                BE + (size_t)q * K * N, (int)N,
+                                0.0, PQ + (size_t)q * M * N + i0 * N, (int)N);
+            }
+            if (pr) { pr->gemm_ops += 2.0 * (double)M * (double)N * (double)K * npt; pr->t_gemm += oz2_wtime() - tt; }
+            tt = oz2_wtime();
+            const double dinv = 1.0 / (double)m, mm = (double)m;
+#pragma omp parallel for schedule(static)
+            for (long e = 0; e < (long)(M * N); e++) {
+                int64_t r[64];
+                for (int q = 0; q < npt; q++) {
+                    double x = PQ[(size_t)q * M * N + (size_t)e];
+                    double qq = floor(x * dinv);
+                    double rr = x - qq * mm;
+                    if (rr < 0.0) rr += mm; else if (rr >= mm) rr -= mm;
+                    r[q] = (int64_t)rr;
+                }
+                size_t off = ((size_t)e / OZ2_BS) * (size_t)L * OZ2_BS
+                           + (size_t)l * OZ2_BS + ((size_t)e % OZ2_BS);
+                for (int g = g0; g <= gmax; g++) {
+                    const uint64_t *vg = Vi + (size_t)g * npt;
+                    unsigned __int128 a = 0;
+                    for (int q = 0; q < npt; q++) a += (unsigned __int128)(vg[q] * (uint64_t)r[q]);
+                    res[(size_t)(g - g0) * ntile * (size_t)L * OZ2_BS + off] = (uint32_t)(a % (uint64_t)m);
+                }
+            }
+            if (pr) pr->t_red += oz2_wtime() - tt;
+            continue;
+        }
 
         for (int g = g0; g <= gmax; g++) {
             tt = oz2_wtime();
@@ -248,6 +477,7 @@ int oz2_gemm_slice_f64(const oz2_ctx *ctx, size_t M, size_t N, size_t K,
 
 done:
     openblas_set_num_threads(obl_save);
+    oz2_free(AE); oz2_free(BE); oz2_free(PQ); free(pwq); free(Vi);
     oz2_free(pw); oz2_free(Ares); oz2_free(Bres); oz2_free(Cd); oz2_free(res);
     return rc;
 }

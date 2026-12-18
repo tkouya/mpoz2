@@ -83,6 +83,11 @@ void oz2_residue_dense_B_slices(const oz2_digmat *D, size_t K, size_t N,
                                 int nslice, unsigned wd, double *out);
 uint32_t oz2_fp64_mmax(size_t K);
 
+/* centered residues of one run of significands modulo md->m (see oz2_split.c) */
+void oz2_residue_run(const uint16_t *dig, const uint8_t *sgn,
+                     size_t n, size_t stride, unsigned nd,
+                     const oz2_mod *md, const uint32_t *pw, int32_t *out);
+
 /* per-thread working-set budget deciding the GEMM parallelisation; see the
  * measured table in oz2_gemm.c */
 #ifndef OZ2_PLANEPAR_WS

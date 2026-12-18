@@ -407,6 +407,16 @@ static inline void residue_run(const uint16_t *dig, const uint8_t *sgn,
         residue_run_u64(dig, sgn, n, stride, nd, md->m, md->dinv, pw, out);
 }
 
+/* Non-inline entry point for the residue kernel, so that the complex driver
+ * (src/oz2_zsplit.c) can build its own per-modulus operand combinations
+ * (Ar +/- j Ai, Ar + Ai) from the same two Horner runs. */
+void oz2_residue_run(const uint16_t *dig, const uint8_t *sgn,
+                     size_t n, size_t stride, unsigned nd,
+                     const oz2_mod *md, const uint32_t *pw, int32_t *out)
+{
+    residue_run(dig, sgn, n, stride, nd, md, pw, out);
+}
+
 /* balanced base-128 split of a centered residue */
 static inline void split2(int32_t r, int8_t *l0, int8_t *l1, int8_t *ls)
 {

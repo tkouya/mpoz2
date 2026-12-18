@@ -13,6 +13,7 @@
 #include <math.h>
 #include <cblas.h>
 #include "oz2_internal.h"
+#include "oz2_gpu.h"
 extern void openblas_set_num_threads(int);
 extern int  openblas_get_num_threads(void);
 #ifdef _OPENMP
@@ -99,6 +100,17 @@ static void pow16_table(uint32_t m, unsigned nd, uint32_t *pw)
 }
 
 
+/* GPU offload: the host fills the dense residues of one modulus */
+typedef struct { const oz2_digmat *DA, *DB; size_t M, N, K; const oz2_ctx *ctx;
+                 const uint32_t *pwtab; } gpu_fill_arg;
+static void gpu_fill_real(void *a_, int l, double *hA, double *hB)
+{
+    const gpu_fill_arg *a = (const gpu_fill_arg *)a_;
+    const uint32_t *pw = a->pwtab + (size_t)l * a->ctx->nd;
+    oz2_residue_dense_A(a->DA, a->M, a->K, &a->ctx->mod[l], pw, hA);
+    oz2_residue_dense_B(a->DB, a->K, a->N, &a->ctx->mod[l], pw, hB);
+}
+
 /* nc == 0: A/B/C are mpfr_t arrays.  nc in {1,2,3,4}: A/B/C are arrays of
  * double[nc] expansions (binary64 / DD / TD / QD) handled directly, with no
  * mpfr_t intermediate anywhere in the pipeline. */
@@ -171,20 +183,76 @@ static int oz2_gemm_ctx_io(oz2_ctx *ctx,
 
     const int res32 = (ctx->backend == OZ2_FP64);
     const size_t ressz = res32 ? sizeof(uint32_t) : sizeof(uint16_t);
-    void *res = oz2_alloc(nblk * (size_t)L * OZ2_BS * ressz);
+    const int on_gpu = res32 && oz2_gpu_active();
+    void *res = on_gpu ? oz2_gpu_pinned(0, nblk * (size_t)L * OZ2_BS * ressz)
+                       : oz2_alloc(nblk * (size_t)L * OZ2_BS * ressz);
     int8_t **PA = NULL, **PB = NULL;
     int32_t *G[3] = { NULL, NULL, NULL };
     mpfr_exp_t *ea = NULL, *eb = NULL;
     if (!res) { oz2_digmat_clear(&DA); oz2_digmat_clear(&DB); return -1; }
+    if (!on_gpu) {
 #pragma omp parallel for schedule(static)
     for (long b = 0; b < (long)nblk; b++)
         memset((char *)res + (size_t)b * (size_t)L * OZ2_BS * ressz, 0,
                (size_t)L * OZ2_BS * ressz);
+    }
 
     uint32_t *pwtab = (uint32_t *)oz2_alloc((size_t)L * nd * sizeof(uint32_t));
     for (int l = 0; l < L; l++) pow16_table(ctx->mod[l].m, nd, pwtab + (size_t)l * nd);
 
-    if (ctx->backend == OZ2_FP64) {
+    if (on_gpu && !getenv("OZ2_GPU_HOSTCRT")) {
+        /* ---- whole pipeline on the GPU; only the MPFR store stays here --- */
+        oz2g_mod *gm = (oz2g_mod *)malloc((size_t)L * sizeof(oz2g_mod));
+        uint32_t *mm = (uint32_t *)malloc((size_t)L * 4), *ui = (uint32_t *)malloc((size_t)L * 4);
+        for (int l = 0; l < L; l++) { gm[l].m = mm[l] = ctx->mod[l].m; ui[l] = ctx->mod[l].uinv;
+                                      gm[l].kind = OZ2G_REAL; gm[l].inv2 = gm[l].inv2j = 0; }
+        oz2g_crt cr = { L, (int)nd, (int)ctx->np, ctx->n32, mm, ui, ctx->Mi32, ctx->P32, ctx->Ph32, pwtab };
+        oz2g_dig ga = { DA.dig, DA.sgn }, gb = { DB.dig, DB.sgn };
+        uint64_t *xr = NULL, *xi = NULL; int8_t *sr = NULL, *si = NULL;
+        tt = oz2_wtime();
+        int grc = oz2_gpu_gemm_full(0, &cr, gm, NULL, M, N, K, &ga, &gb, &xr, &sr, &xi, &si, NULL);
+        pr.t_gemm += oz2_wtime() - tt;
+        free(gm); free(mm); free(ui);
+        if (grc == 0) {
+            pr.gemm_ops += 2.0 * (double)M * (double)N * (double)K * L;
+            tt = oz2_wtime();
+            const mp_size_t np = ctx->np;
+#pragma omp parallel for schedule(static)
+            for (long i = 0; i < (long)M; i++)
+                for (size_t j = 0; j < N; j++) {
+                    size_t e = (size_t)i * N + j;
+                    mpfr_exp_t ex = (mpfr_exp_t)DA.e[i] + DB.e[j] - 2 * (mpfr_exp_t)t;
+                    if (nc) oz2_store_exp((double *)C + ((size_t)i * ldc + j) * (size_t)nc,
+                                          nc, (mp_limb_t *)xr + e * np, np, sr[e], ex);
+                    else    oz2_store_mpfr((mpfr_t *)C + (size_t)i * ldc + j,
+                                           (mp_limb_t *)xr + e * np, np, sr[e], ex);
+                }
+            pr.t_crt = oz2_wtime() - tt;
+            pr.t_total = oz2_wtime() - T0;
+            if (opts->verbose)
+                fprintf(stderr, "  [oz2 GPU] split %.3fs  gpu(res+gemm+red+crt) %.3fs  store %.3fs  total %.3fs\n",
+                        pr.t_split, pr.t_gemm, pr.t_crt, pr.t_total);
+            oz2_free(pwtab); oz2_digmat_clear(&DA); oz2_digmat_clear(&DB);
+            return 0;
+        }
+        if (grc < 0) { oz2_free(pwtab); oz2_digmat_clear(&DA); oz2_digmat_clear(&DB); return -1; }
+        /* grc == 1: CRT too wide for the device kernel -> host CRT below */
+    }
+    if (on_gpu) {
+        /* ---- 2+3. on the GPU: residues filled here, products + mod m there */
+        oz2g_mod *gm = (oz2g_mod *)malloc((size_t)L * sizeof(oz2g_mod));
+        for (int l = 0; l < L; l++) { gm[l].m = ctx->mod[l].m; gm[l].kind = OZ2G_REAL; gm[l].inv2 = gm[l].inv2j = 0; }
+        gpu_fill_arg ga = { &DA, &DB, M, N, K, ctx, pwtab };
+        tt = oz2_wtime();
+        rc = oz2_gpu_modloop(L, gm, M, N, K, 1, 1, 1, 0, 1, gpu_fill_real, &ga,
+                             (uint32_t *)res, NULL, NULL);
+        pr.t_gemm += oz2_wtime() - tt;
+        pr.gemm_ops += 2.0 * (double)M * (double)N * (double)K * L;
+        free(gm);
+        ea = DA.e; eb = DB.e; DA.e = NULL; DB.e = NULL;
+        oz2_digmat_clear(&DA); oz2_digmat_clear(&DB);
+        if (rc) { oz2_free(pwtab); goto cleanup1; }
+    } else if (ctx->backend == OZ2_FP64) {
         /* ---- 2+3. binary64 backend: residues -> dense double -> DGEMM ---- */
         /* single-threaded BLAS inside our own OpenMP row blocking; the
          * previous setting is restored before returning so that callers
@@ -400,7 +468,7 @@ static int oz2_gemm_ctx_io(oz2_ctx *ctx,
 
 cleanup1:
     for (int p = 0; p < 3; p++) oz2_free(G[p]);
-    oz2_free(res);
+    if (!on_gpu) oz2_free(res);
     oz2_free(ea); oz2_free(eb);
 cleanup0:
     if (PA) for (int p = 0; p < npl; p++) oz2_free(PA[p]);

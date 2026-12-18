@@ -12,6 +12,7 @@
 #include <time.h>
 #include <sys/mman.h>
 #include "oz2_internal.h"
+#include "oz2_gpu.h"
 
 /* Large buffers are 2 MiB-aligned and marked MADV_HUGEPAGE: the packed AMX
  * planes are written with non-temporal stores at large strides, which is
@@ -407,7 +408,37 @@ oz2_ctx *oz2_ctx_new_opts(size_t M, size_t N, size_t K, unsigned t_bits,
     int ns = o ? o->nslice : 0;
     oz2_backend be = o ? o->backend : OZ2_AMX_INT8;
     if (ns == 1) return oz2_ctx_new(K, t_bits, be);
-    if (ns == 0) ns = oz2_slice_hint(M, N, K, t_bits, be);
+    /* GPU: the whole single-pass pipeline (incl. CRT) runs on the device, so
+     * slicing -- which trades a narrower CRT for more host work -- only pays
+     * at very high precision (OZ2_GPU_SLICE_T, default 15000 bits: the single-pass GPU CRT holds P < 2^32768). */
+    /* With Toom-ns on the device (OZ2_GPU_TOOM, default on) slicing pays on
+     * the GPU from the same point as on the CPU (GB10: Lotkin n=2048,
+     * p=12544 347 s single pass -> 111 s sliced), so the default threshold
+     * drops to 2500 bits: measured on GB10 (random n=2048, LU2), slicing
+     * still loses at p = 1696 (complex 29.7 vs 27.2 s) and wins from
+     * p = 3392 (real 26.3 vs 37.8 s, complex 67.1 vs 76.4 s). */
+    const int gpu_toom = !getenv("OZ2_GPU_TOOM") || atoi(getenv("OZ2_GPU_TOOM")) != 0;
+    if (ns == 0 && be == OZ2_FP64 && !getenv("OZ2_NSLICE") && oz2_gpu_active()) {
+        unsigned tmax = getenv("OZ2_GPU_SLICE_T") ? (unsigned)atoi(getenv("OZ2_GPU_SLICE_T")) : (gpu_toom ? 2500u : 15000u);
+        if (t_bits <= tmax) return oz2_ctx_new(K, t_bits, be);
+    }
+    if (ns == 0) {
+        ns = oz2_slice_hint(M, N, K, t_bits, be);
+        /* the hint balances conversion (~1/ns) against a schoolbook GEMM
+         * window (~ns/2 products per modulus); the binary64 sliced driver
+         * multiplies the chunks by Toom-ns (2ns-1 products), so the GEMM
+         * side grows far more slowly and more slices pay.  Factor and cap
+         * measured on Lotkin n=2048, p=12544 (OZ2_TOOM_NSF, OZ2_TOOM_NSMAX);
+         * thin products (L_b, the TRSM) lose with more slices, so square-ish
+         * shapes only. */
+        const char *e = getenv("OZ2_SLICE_MUL");
+        if (ns > 1 && be == OZ2_FP64 && (M < N ? M : N) >= 512 && K >= 256 && !(e && atoi(e) == 0) && !getenv("OZ2_NSLICE") && (!oz2_gpu_active() || gpu_toom)) {
+            double f = getenv("OZ2_TOOM_NSF") ? atof(getenv("OZ2_TOOM_NSF")) : 2.0;
+            int mx = getenv("OZ2_TOOM_NSMAX") ? atoi(getenv("OZ2_TOOM_NSMAX")) : 12;
+            int v = (int)(ns * f + 0.5);
+            ns = v > mx ? (ns > mx ? ns : mx) : v;
+        }
+    }
     if (ns <= 1) return oz2_ctx_new(K, t_bits, be);
     oz2_ctx *c = oz2_ctx_new_slice(K, t_bits, be, ns);
     return c ? c : oz2_ctx_new(K, t_bits, be);
